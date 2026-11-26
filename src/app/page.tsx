@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import {
   Camera,
   Video,
@@ -32,9 +32,27 @@ interface TranscriptItem {
   time?: string;
 }
 
+const DEFAULT_PUBLIC_BACKEND = "https://control-hardwood-rage.ngrok-free.dev";
+const DEFAULT_LOCAL_BACKEND = "http://192.168.50.185:8008";
+
+function normalizeBackendUrls(raw: string) {
+  let cleaned = (raw || "").trim().replace(/\/+$/, "");
+  if (!cleaned) {
+    cleaned = DEFAULT_PUBLIC_BACKEND;
+  }
+  if (!/^https?:\/\//i.test(cleaned)) {
+    const isLocalIp = /^(localhost|127\.0\.0\.1|192\.168\.|10\.|172\.)/.test(cleaned);
+    cleaned = `${isLocalIp ? "http" : "https"}://${cleaned}`;
+  }
+  const wsBase = cleaned.replace(/^https:\/\//i, "wss://").replace(/^http:\/\//i, "ws://");
+  return {
+    httpBase: cleaned,
+    wsCameraUrl: `${wsBase}/ws/camera`,
+  };
+}
+
 export default function Home() {
-  const [serverIp, setServerIp] = useState<string>("192.168.50.185");
-  const [serverPort, setServerPort] = useState<string>("8008");
+  const [backendUrl, setBackendUrl] = useState<string>(DEFAULT_PUBLIC_BACKEND);
   const [volume, setVolume] = useState<number>(35);
 
   const [showConfig, setShowConfig] = useState<boolean>(false);
@@ -60,6 +78,8 @@ export default function Home() {
   const isStreamingRef = useRef<boolean>(true);
   const cameraEnabledRef = useRef<boolean>(true);
 
+  const { httpBase, wsCameraUrl } = useMemo(() => normalizeBackendUrls(backendUrl), [backendUrl]);
+
   useEffect(() => {
     isStreamingRef.current = isStreaming;
   }, [isStreaming]);
@@ -72,30 +92,56 @@ export default function Home() {
     }
   }, [cameraEnabled]);
 
-  // Auto-detect host IP from server network interfaces or browser URL
+  // Initialize backend URL: ?backend= query param -> localStorage -> local host-ip (if localhost) -> public HTTPS tunnel
   useEffect(() => {
-    fetch("/api/host-ip")
-      .then((res) => res.json())
-      .then((data) => {
-        if (data.ip && data.ip !== "127.0.0.1") {
-          setServerIp(data.ip);
-        }
-      })
-      .catch(() => {});
+    if (typeof window === "undefined") return;
 
-    if (typeof window !== "undefined") {
-      const host = window.location.hostname;
-      if (host && host !== "localhost" && host !== "127.0.0.1" && host !== "192.168.4.1") {
-        setServerIp(host);
-      }
+    const params = new URLSearchParams(window.location.search);
+    const queryBackend = params.get("backend");
+    if (queryBackend) {
+      setBackendUrl(queryBackend);
+      localStorage.setItem("vision_backend_url", queryBackend);
+      return;
+    }
+
+    const saved = localStorage.getItem("vision_backend_url");
+    if (saved) {
+      setBackendUrl(saved);
+      return;
+    }
+
+    const host = window.location.hostname;
+    if (host === "localhost" || host === "127.0.0.1") {
+      fetch("/api/host-ip")
+        .then((res) => res.json())
+        .then((data) => {
+          if (data.ip && data.ip !== "127.0.0.1") {
+            setBackendUrl(`http://${data.ip}:${data.port || "8008"}`);
+          } else {
+            setBackendUrl(DEFAULT_LOCAL_BACKEND);
+          }
+        })
+        .catch(() => setBackendUrl(DEFAULT_LOCAL_BACKEND));
+    } else if (window.location.protocol === "http:") {
+      setBackendUrl(`http://${host}:8008`);
+    } else {
+      setBackendUrl(DEFAULT_PUBLIC_BACKEND);
     }
   }, []);
+
+  const handleBackendUrlChange = (val: string) => {
+    setBackendUrl(val);
+    if (typeof window !== "undefined") {
+      localStorage.setItem("vision_backend_url", val);
+    }
+  };
 
   // Poll backend status & transcripts
   const checkServer = useCallback(async () => {
     try {
-      const res = await fetch(`http://${serverIp}:${serverPort}/api/status`, {
-        signal: AbortSignal.timeout(2000),
+      const res = await fetch(`${httpBase}/api/status`, {
+        headers: { "ngrok-skip-browser-warning": "true" },
+        signal: AbortSignal.timeout(3000),
       });
       if (res.ok) {
         const data = await res.json();
@@ -116,8 +162,9 @@ export default function Home() {
 
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
       try {
-        const tRes = await fetch(`http://${serverIp}:${serverPort}/api/transcripts`, {
-          signal: AbortSignal.timeout(2000),
+        const tRes = await fetch(`${httpBase}/api/transcripts`, {
+          headers: { "ngrok-skip-browser-warning": "true" },
+          signal: AbortSignal.timeout(3000),
         });
         if (tRes.ok) {
           const tData: TranscriptItem[] = await tRes.json();
@@ -129,7 +176,7 @@ export default function Home() {
         // Ignore when offline
       }
     }
-  }, [serverIp, serverPort]);
+  }, [httpBase]);
 
   useEffect(() => {
     checkServer();
@@ -161,7 +208,7 @@ export default function Home() {
       const isLocal = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
       if (!window.isSecureContext && !isLocal) {
         setCameraActive(false);
-        setCameraError("Browser blocks camera on non-localhost HTTP. Open via localhost:3000 or HTTPS.");
+        setCameraError("Browser blocks camera on non-localhost HTTP. Open via HTTPS or localhost.");
         return;
       }
     }
@@ -258,11 +305,9 @@ export default function Home() {
 
     const connect = () => {
       if (disposed) return;
-      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const wsUrl = `${proto}//${serverIp}:${serverPort}/ws/camera`;
 
       try {
-        const ws = new WebSocket(wsUrl);
+        const ws = new WebSocket(wsCameraUrl);
         wsRef.current = ws;
 
         ws.onopen = () => {
@@ -316,26 +361,25 @@ export default function Home() {
         wsRef.current = null;
       }
     };
-  }, [serverIp, serverPort, sendFrame]);
+  }, [wsCameraUrl, sendFrame]);
 
-  const handleSyncIpAndAudio = async () => {
+  const handleTestAndSave = async () => {
     setIsSaving(true);
-    setAlert({ type: "info", msg: `Updating backend IP (${serverIp}:${serverPort}) & volume (${volume}%)...` });
+    setAlert({ type: "info", msg: `Testing connection to ${httpBase}...` });
     try {
-      const res = await fetch("/api/update-ip", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ server_ip: serverIp, server_port: serverPort, volume }),
+      const res = await fetch(`${httpBase}/api/status`, {
+        headers: { "ngrok-skip-browser-warning": "true" },
+        signal: AbortSignal.timeout(3000),
       });
-      const data = await res.json();
-      if (res.ok && data.success) {
-        setAlert({ type: "success", msg: data.message });
+      if (res.ok) {
+        localStorage.setItem("vision_backend_url", backendUrl);
+        setAlert({ type: "success", msg: `Connected to backend (${httpBase})!` });
         checkServer();
       } else {
-        setAlert({ type: "error", msg: data.message || "Failed to update settings on speaker." });
+        setAlert({ type: "error", msg: `Backend returned status ${res.status}.` });
       }
     } catch {
-      setAlert({ type: "error", msg: "Network error updating settings on speaker." });
+      setAlert({ type: "error", msg: `Could not reach ${httpBase}. Make sure backend & ngrok tunnel are running.` });
     } finally {
       setIsSaving(false);
     }
@@ -463,9 +507,9 @@ export default function Home() {
             <p className="text-xs text-slate-600 bg-white/85 backdrop-blur-sm border border-slate-200/80 rounded-full px-3.5 py-1 shadow-sm inline-block">
               {cameraEnabled
                 ? cameraActive && wsConnected && isStreaming
-                  ? `Vision Agent Active (${serverIp}:${serverPort})`
-                  : `Backend: ${serverIp}:${serverPort}`
-                : `Voice Agent Active (${serverIp}:${serverPort})`}
+                  ? `Vision Agent Active`
+                  : `Backend: ${httpBase}`
+                : `Voice Agent Active`}
             </p>
           )}
         </div>
@@ -538,7 +582,7 @@ export default function Home() {
               <div>
                 <h2 className="text-sm font-bold text-slate-900">Backend Configuration</h2>
                 <p className="text-[11px] text-slate-500">
-                  Configure Relay Server IP, Port &amp; Speaker Volume
+                  Connect Vercel HTTPS frontend to your backend tunnel or local IP
                 </p>
               </div>
               <button
@@ -572,25 +616,18 @@ export default function Home() {
             )}
 
             <div className="space-y-3">
-              <div className="grid grid-cols-3 gap-2">
-                <div className="col-span-2 space-y-1">
-                  <label className="text-xs font-semibold text-slate-700">Backend IP</label>
-                  <input
-                    type="text"
-                    value={serverIp}
-                    onChange={(e) => setServerIp(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-300 focus:border-blue-500 focus:bg-white rounded-xl text-sm outline-none"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-slate-700">Port</label>
-                  <input
-                    type="text"
-                    value={serverPort}
-                    onChange={(e) => setServerPort(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-300 focus:border-blue-500 focus:bg-white rounded-xl text-sm outline-none"
-                  />
-                </div>
+              <div className="space-y-1">
+                <label className="text-xs font-semibold text-slate-700">Backend URL (HTTPS Tunnel or Local IP)</label>
+                <input
+                  type="text"
+                  value={backendUrl}
+                  onChange={(e) => handleBackendUrlChange(e.target.value)}
+                  placeholder="https://control-hardwood-rage.ngrok-free.dev"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-300 focus:border-blue-500 focus:bg-white rounded-xl text-sm outline-none font-mono"
+                />
+                <p className="text-[10px] text-slate-400">
+                  WebSocket: <span className="font-mono text-slate-500">{wsCameraUrl}</span>
+                </p>
               </div>
 
               <div className="space-y-1.5">
@@ -612,12 +649,12 @@ export default function Home() {
 
               <button
                 type="button"
-                onClick={handleSyncIpAndAudio}
+                onClick={handleTestAndSave}
                 disabled={isSaving}
                 className="w-full py-2.5 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center justify-center gap-1.5 transition-all shadow-sm disabled:opacity-50"
               >
                 {isSaving ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-                Push IP &amp; Audio to Speaker
+                Save &amp; Connect Backend
               </button>
             </div>
           </div>
