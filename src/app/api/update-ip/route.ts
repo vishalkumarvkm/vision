@@ -5,6 +5,7 @@ export async function POST(req: Request) {
     const body = await req.json().catch(() => ({}));
     const server_ip = body.server_ip || "192.168.50.185";
     const server_port = (body.server_port || "8008").toString();
+    const volume = body.volume !== undefined ? body.volume.toString() : undefined;
 
     // Candidate speaker endpoints
     const candidateIps = [
@@ -18,10 +19,14 @@ export async function POST(req: Request) {
 
     for (const ip of candidateIps) {
       try {
-        const payload = new URLSearchParams({
+        const params: Record<string, string> = {
           server_ip,
           server_port,
-        }).toString();
+        };
+        if (volume !== undefined) {
+          params.volume = volume;
+        }
+        const payload = new URLSearchParams(params).toString();
 
         const res = await fetch(`http://${ip}/api/save`, {
           method: "POST",

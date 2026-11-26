@@ -15,7 +15,7 @@ const geistMono = localFont({
 
 export const metadata: Metadata = {
   title: "Live Speaker Setup",
-  description: "Configure Wi-Fi, Password, and Relay Server for ESP32-S3 Live Speaker",
+  description: "Configure Relay Server, Audio Volume, and Vision Camera Eye for ESP32-S3 Live Speaker",
 };
 
 export default function RootLayout({
