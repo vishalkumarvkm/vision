@@ -3,6 +3,8 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import {
   Camera,
+  Video,
+  VideoOff,
   SwitchCamera,
   Pause,
   Play,
@@ -12,7 +14,8 @@ import {
   Send,
   CheckCircle2,
   AlertCircle,
-  Info
+  Info,
+  Mic
 } from "lucide-react";
 
 interface ServerStatus {
@@ -20,6 +23,7 @@ interface ServerStatus {
   voice?: string;
   connected_speakers?: number;
   connected_cameras?: number;
+  agent_mode?: "vision" | "voice";
 }
 
 interface TranscriptItem {
@@ -40,7 +44,8 @@ export default function Home() {
   const [serverStats, setServerStats] = useState<ServerStatus>({});
   const [latestTranscript, setLatestTranscript] = useState<TranscriptItem | null>(null);
 
-  // Camera Eye states
+  // Camera On/Off & Vision/Voice Agent Mode
+  const [cameraEnabled, setCameraEnabled] = useState<boolean>(true);
   const [cameraActive, setCameraActive] = useState<boolean>(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [isStreaming, setIsStreaming] = useState<boolean>(true);
@@ -53,10 +58,19 @@ export default function Home() {
   const streamRef = useRef<MediaStream | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const isStreamingRef = useRef<boolean>(true);
+  const cameraEnabledRef = useRef<boolean>(true);
 
   useEffect(() => {
     isStreamingRef.current = isStreaming;
   }, [isStreaming]);
+
+  useEffect(() => {
+    cameraEnabledRef.current = cameraEnabled;
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "mode", vision_enabled: cameraEnabled }));
+    }
+  }, [cameraEnabled]);
 
   // Auto-detect host IP from server network interfaces or browser URL
   useEffect(() => {
@@ -91,6 +105,7 @@ export default function Home() {
           voice: data.voice,
           connected_speakers: data.connected_speakers ?? 0,
           connected_cameras: data.connected_cameras ?? 0,
+          agent_mode: data.agent_mode,
         });
       } else {
         setServerOnline(false);
@@ -122,6 +137,18 @@ export default function Home() {
     return () => clearInterval(timer);
   }, [checkServer]);
 
+  const stopCamera = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setCameraActive(false);
+    setCameraError(null);
+  }, []);
+
   // Start / Restart Webcam
   const startCamera = useCallback(async (mode: "environment" | "user") => {
     setCameraError(null);
@@ -150,7 +177,6 @@ export default function Home() {
         video: { facingMode: { ideal: mode }, width: { ideal: 1280 }, height: { ideal: 720 } },
         audio: false,
       });
-      // Zoom out to minimum zoom if hardware supports zoom capability
       const videoTrack = stream.getVideoTracks()[0];
       if (videoTrack && typeof videoTrack.getCapabilities === "function") {
         const caps = videoTrack.getCapabilities() as MediaTrackCapabilities & { zoom?: { min: number; max: number } };
@@ -179,25 +205,35 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    startCamera(facingMode);
+    if (cameraEnabled) {
+      startCamera(facingMode);
+    } else {
+      stopCamera();
+    }
     return () => {
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
       }
     };
-  }, [facingMode, startCamera]);
+  }, [cameraEnabled, facingMode, startCamera, stopCamera]);
 
   // Capture and send lightweight wide-angle JPEG frame to backend /ws/camera
   const sendFrame = useCallback(() => {
     const ws = wsRef.current;
     const video = videoRef.current;
     const canvas = canvasRef.current;
-    // Backpressure guard: skip frame if socket buffer is backed up
-    if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 65536 || !video || !canvas || !video.videoWidth) {
+    if (
+      !cameraEnabledRef.current ||
+      !ws ||
+      ws.readyState !== WebSocket.OPEN ||
+      ws.bufferedAmount > 65536 ||
+      !video ||
+      !canvas ||
+      !video.videoWidth
+    ) {
       return;
     }
 
-    // 512px wide keeps the full 16:9 wide-angle view while keeping payload tiny (~10-15 KB) for zero latency
     const maxWidth = 512;
     const scale = Math.min(1, maxWidth / video.videoWidth);
     const w = Math.floor(video.videoWidth * scale);
@@ -214,7 +250,7 @@ export default function Home() {
     setFramesSent((prev) => prev + 1);
   }, []);
 
-  // Connect WebSocket to backend /ws/camera and stream 1 FPS
+  // Connect WebSocket to backend /ws/camera and sync mode + 1 FPS frames
   useEffect(() => {
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let frameTimer: ReturnType<typeof setInterval> | null = null;
@@ -231,9 +267,10 @@ export default function Home() {
 
         ws.onopen = () => {
           setWsConnected(true);
+          ws.send(JSON.stringify({ type: "mode", vision_enabled: cameraEnabledRef.current }));
           if (frameTimer) clearInterval(frameTimer);
           frameTimer = setInterval(() => {
-            if (isStreamingRef.current) {
+            if (cameraEnabledRef.current && isStreamingRef.current) {
               sendFrame();
             }
           }, 1000);
@@ -307,18 +344,45 @@ export default function Home() {
   const isSpeakerActive = serverOnline && (serverStats.connected_speakers ?? 0) > 0;
 
   return (
-    <main className="relative w-screen h-screen overflow-hidden bg-slate-950 text-slate-800 select-none">
-      {/* Full-Screen Live Camera Eye (object-contain prevents cropping/zooming in) */}
-      <video
-        ref={videoRef}
-        autoPlay
-        playsInline
-        muted
-        className={`absolute inset-0 w-full h-full object-contain ${cameraActive ? "opacity-100" : "opacity-0"}`}
-      />
+    <main
+      className={`relative w-screen h-screen overflow-hidden select-none transition-colors duration-300 ${
+        cameraEnabled ? "bg-slate-950 text-slate-800" : "bg-white text-slate-800"
+      }`}
+    >
+      {/* Full-Screen Live Camera Eye (when Camera ON) */}
+      {cameraEnabled && (
+        <video
+          ref={videoRef}
+          autoPlay
+          playsInline
+          muted
+          className={`absolute inset-0 w-full h-full object-contain ${cameraActive ? "opacity-100" : "opacity-0"}`}
+        />
+      )}
 
-      {/* Camera Error / Permission Fallback */}
-      {!cameraActive && (
+      {/* Voice Agent View (when Camera OFF) */}
+      {!cameraEnabled && (
+        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center p-6 text-center gap-5 bg-white">
+          <div
+            className={`w-36 h-36 rounded-full border-[3.5px] border-blue-500 flex items-center justify-center transition-shadow duration-500 ${
+              isSpeakerActive
+                ? "shadow-[0_0_45px_rgba(59,130,246,0.22)] bg-blue-50/40"
+                : "bg-slate-50"
+            }`}
+          >
+            <Mic className={`w-14 h-14 text-blue-600 ${isSpeakerActive ? "animate-pulse" : "opacity-75"}`} />
+          </div>
+          <div className="space-y-1">
+            <h2 className="text-lg font-bold text-slate-900">Voice Agent Mode</h2>
+            <p className="text-xs text-slate-500">
+              Camera is off. Turn Camera ON below to switch to Vision Agent.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Camera Error / Permission Fallback (when Camera ON but blocked) */}
+      {cameraEnabled && !cameraActive && (
         <div className="absolute inset-0 z-10 flex flex-col items-center justify-center p-6 text-center text-white bg-slate-900/95 gap-3">
           <Camera className="w-10 h-10 text-blue-400" />
           <p className="text-sm text-slate-300 max-w-sm leading-relaxed">
@@ -340,7 +404,7 @@ export default function Home() {
 
       {/* Floating Top Bar */}
       <header className="absolute top-0 left-0 right-0 z-20 p-4 sm:p-6 flex items-center justify-between pointer-events-none">
-        <div className="pointer-events-auto flex items-center gap-2.5 px-3 py-1.5 rounded-full bg-white/90 backdrop-blur-sm border border-slate-200 shadow-sm text-xs font-medium text-slate-700">
+        <div className="pointer-events-auto flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-white/90 backdrop-blur-sm border border-slate-200 shadow-sm text-xs font-medium text-slate-700">
           <span
             className={`w-2.5 h-2.5 rounded-full ${
               isSpeakerActive
@@ -358,11 +422,19 @@ export default function Home() {
               : "Backend Offline"}
           </span>
 
-          {cameraActive && (
-            <span className="pl-2 border-l border-slate-200 font-mono text-[11px] text-blue-600">
-              {isStreaming ? (wsConnected ? `EYE • ${framesSent}f` : "CONNECTING...") : "PAUSED"}
-            </span>
-          )}
+          <span
+            className={`pl-2 border-l border-slate-200 font-semibold text-[11px] ${
+              cameraEnabled ? "text-blue-600" : "text-indigo-600"
+            }`}
+          >
+            {cameraEnabled
+              ? isStreaming
+                ? wsConnected
+                  ? `Vision Agent • ${framesSent}f`
+                  : "Vision Agent • Connecting..."
+                : "Vision Agent • Paused"
+              : "Voice Agent"}
+          </span>
         </div>
 
         {/* Top-Right "backend config" button */}
@@ -389,36 +461,66 @@ export default function Home() {
             </p>
           ) : (
             <p className="text-xs text-slate-600 bg-white/85 backdrop-blur-sm border border-slate-200/80 rounded-full px-3.5 py-1 shadow-sm inline-block">
-              {cameraActive && wsConnected && isStreaming
-                ? `Streaming camera eye to Gemini (${serverIp}:${serverPort})`
-                : `Backend: ${serverIp}:${serverPort}`}
+              {cameraEnabled
+                ? cameraActive && wsConnected && isStreaming
+                  ? `Vision Agent Active (${serverIp}:${serverPort})`
+                  : `Backend: ${serverIp}:${serverPort}`
+                : `Voice Agent Active (${serverIp}:${serverPort})`}
             </p>
           )}
         </div>
 
-        {/* Two Circular Action Buttons */}
-        <div className="pointer-events-auto flex items-center justify-center gap-8">
+        {/* Bottom Action Buttons */}
+        <div className="pointer-events-auto flex items-center justify-center gap-6">
+          {/* Camera ON / OFF Toggle */}
           <button
             type="button"
-            onClick={() => setFacingMode((prev) => (prev === "user" ? "environment" : "user"))}
-            title="Flip Front / Back Camera"
-            className="w-14 h-14 rounded-full border-[3px] border-blue-500 bg-white/90 backdrop-blur-sm hover:bg-white text-blue-600 flex items-center justify-center shadow-md transition-all hover:scale-105 active:scale-95"
-          >
-            <SwitchCamera className="w-6 h-6" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setIsStreaming((prev) => !prev)}
-            title={isStreaming ? "Pause Camera Stream" : "Resume Camera Stream"}
-            className={`w-14 h-14 rounded-full border-[3px] border-blue-500 flex items-center justify-center shadow-md transition-all hover:scale-105 active:scale-95 ${
-              isStreaming
-                ? "bg-white/90 backdrop-blur-sm hover:bg-white text-blue-600"
-                : "bg-blue-600 text-white hover:bg-blue-700"
+            onClick={() => setCameraEnabled((prev) => !prev)}
+            title={cameraEnabled ? "Turn Camera OFF (Switch to Voice Agent)" : "Turn Camera ON (Switch to Vision Agent)"}
+            className={`h-14 px-5 rounded-full border-[3px] flex items-center justify-center gap-2 shadow-md font-semibold text-xs transition-all hover:scale-105 active:scale-95 ${
+              cameraEnabled
+                ? "border-blue-500 bg-blue-600 text-white hover:bg-blue-700"
+                : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
             }`}
           >
-            {isStreaming ? <Pause className="w-6 h-6" /> : <Play className="w-6 h-6" />}
+            {cameraEnabled ? (
+              <>
+                <Video className="w-5 h-5" />
+                <span>Camera ON</span>
+              </>
+            ) : (
+              <>
+                <VideoOff className="w-5 h-5 text-rose-500" />
+                <span>Camera OFF</span>
+              </>
+            )}
           </button>
+
+          {cameraEnabled && (
+            <>
+              <button
+                type="button"
+                onClick={() => setFacingMode((prev) => (prev === "user" ? "environment" : "user"))}
+                title="Flip Front / Back Camera"
+                className="w-14 h-14 rounded-full border-[3px] border-blue-500 bg-white/90 backdrop-blur-sm hover:bg-white text-blue-600 flex items-center justify-center shadow-md transition-all hover:scale-105 active:scale-95"
+              >
+                <SwitchCamera className="w-6 h-6" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsStreaming((prev) => !prev)}
+                title={isStreaming ? "Pause Frame Stream" : "Resume Frame Stream"}
+                className={`w-14 h-14 rounded-full border-[3px] border-blue-500 flex items-center justify-center shadow-md transition-all hover:scale-105 active:scale-95 ${
+                  isStreaming
+                    ? "bg-white/90 backdrop-blur-sm hover:bg-white text-blue-600"
+                    : "bg-blue-600 text-white hover:bg-blue-700"
+                }`}
+              >
+                {isStreaming ? <Pause className="w-6 h-6" /> : <Play className="w-6 h-6" />}
+              </button>
+            </>
+          )}
         </div>
       </footer>
 
