@@ -14,9 +14,14 @@ import {
   Send,
   CheckCircle2,
   AlertCircle,
-  Info,
-  Mic
+  Info
 } from "lucide-react";
+import {
+  AgentFace,
+  AgentExpression,
+  detectExpression,
+  EXPRESSION_META
+} from "@/components/AgentFace";
 
 interface ServerStatus {
   model?: string;
@@ -32,8 +37,8 @@ interface TranscriptItem {
   time?: string;
 }
 
-const DEFAULT_PUBLIC_BACKEND = "https://control-hardwood-rage.ngrok-free.dev";
-const DEFAULT_LOCAL_BACKEND = "http://192.168.50.185:8008";
+const DEFAULT_PUBLIC_BACKEND = "https://hardware.pravakta.ai";
+const DEFAULT_LOCAL_BACKEND = "https://hardware.pravakta.ai";
 
 function normalizeBackendUrls(raw: string) {
   let cleaned = (raw || "").trim().replace(/\/+$/, "");
@@ -41,8 +46,8 @@ function normalizeBackendUrls(raw: string) {
     cleaned = DEFAULT_PUBLIC_BACKEND;
   }
   if (!/^https?:\/\//i.test(cleaned)) {
-    const isLocalIp = /^(localhost|127\.0\.0\.1|192\.168\.|10\.|172\.)/.test(cleaned);
-    cleaned = `${isLocalIp ? "http" : "https"}://${cleaned}`;
+    const isRawIp = /^(\d{1,3}\.){3}\d{1,3}(:\d+)?$/i.test(cleaned) || /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(cleaned);
+    cleaned = `${isRawIp ? "http" : "https"}://${cleaned}`;
   }
   const wsBase = cleaned.replace(/^https:\/\//i, "wss://").replace(/^http:\/\//i, "ws://");
   return {
@@ -61,6 +66,10 @@ export default function Home() {
   const [serverOnline, setServerOnline] = useState<boolean | null>(null);
   const [serverStats, setServerStats] = useState<ServerStatus>({});
   const [latestTranscript, setLatestTranscript] = useState<TranscriptItem | null>(null);
+  const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
+  const [audioLevel, setAudioLevel] = useState<number>(0);
+  const [explicitMood, setExplicitMood] = useState<AgentExpression | null>(null);
+  const speakTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Camera On/Off & Vision/Voice Agent Mode
   const [cameraEnabled, setCameraEnabled] = useState<boolean>(true);
@@ -70,6 +79,8 @@ export default function Home() {
   const [facingMode, setFacingMode] = useState<"environment" | "user">("user");
   const [wsConnected, setWsConnected] = useState<boolean>(false);
   const [framesSent, setFramesSent] = useState<number>(0);
+  const [recognizedFaces, setRecognizedFaces] = useState<string[]>([]);
+  const [unknownFaceCount, setUnknownFaceCount] = useState<number>(0);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -112,16 +123,7 @@ export default function Home() {
 
     const host = window.location.hostname;
     if (host === "localhost" || host === "127.0.0.1") {
-      fetch("/api/host-ip")
-        .then((res) => res.json())
-        .then((data) => {
-          if (data.ip && data.ip !== "127.0.0.1") {
-            setBackendUrl(`http://${data.ip}:${data.port || "8008"}`);
-          } else {
-            setBackendUrl(DEFAULT_LOCAL_BACKEND);
-          }
-        })
-        .catch(() => setBackendUrl(DEFAULT_LOCAL_BACKEND));
+      setBackendUrl(DEFAULT_LOCAL_BACKEND);
     } else if (window.location.protocol === "http:") {
       setBackendUrl(`http://${host}:8008`);
     } else {
@@ -326,6 +328,17 @@ export default function Home() {
             const msg = JSON.parse(event.data);
             if (msg.type === "transcript" && msg.text) {
               setLatestTranscript({ role: msg.role, text: msg.text });
+              if (msg.role === "user") {
+                setExplicitMood(null);
+              }
+            } else if (msg.type === "speech_state") {
+              setIsSpeaking(Boolean(msg.speaking));
+              setAudioLevel(typeof msg.level === "number" ? msg.level : 0);
+            } else if (msg.type === "expression" && msg.mood) {
+              setExplicitMood(msg.mood as AgentExpression);
+            } else if (msg.type === "face_recognition") {
+              setRecognizedFaces(Array.isArray(msg.known_names) ? msg.known_names : []);
+              setUnknownFaceCount(typeof msg.unknown_count === "number" ? msg.unknown_count : 0);
             }
           } catch {
             // Ignore malformed messages
@@ -379,18 +392,38 @@ export default function Home() {
         setAlert({ type: "error", msg: `Backend returned status ${res.status}.` });
       }
     } catch {
-      setAlert({ type: "error", msg: `Could not reach ${httpBase}. Make sure backend & ngrok tunnel are running.` });
+      setAlert({ type: "error", msg: `Could not reach ${httpBase}. Make sure the backend server is running.` });
     } finally {
       setIsSaving(false);
     }
   };
 
   const isSpeakerActive = serverOnline && (serverStats.connected_speakers ?? 0) > 0;
+  const agentExpression = useMemo(
+    () => explicitMood || detectExpression(latestTranscript?.text, latestTranscript?.role),
+    [explicitMood, latestTranscript]
+  );
+  const expressionMeta = EXPRESSION_META[agentExpression];
+
+  useEffect(() => {
+    if (latestTranscript?.role === "gemini") {
+      setIsSpeaking(true);
+      if (speakTimerRef.current) clearTimeout(speakTimerRef.current);
+      speakTimerRef.current = setTimeout(() => setIsSpeaking(false), 2800);
+    } else if (latestTranscript?.role === "user") {
+      setIsSpeaking(false);
+    }
+    return () => {
+      if (speakTimerRef.current) clearTimeout(speakTimerRef.current);
+    };
+  }, [latestTranscript]);
 
   return (
     <main
-      className={`relative w-screen h-screen overflow-hidden select-none transition-colors duration-300 ${
-        cameraEnabled ? "bg-slate-950 text-slate-800" : "bg-white text-slate-800"
+      className={`relative w-full h-[100dvh] max-w-full overflow-hidden select-none transition-colors duration-300 ${
+        cameraEnabled
+          ? "bg-slate-950 text-slate-800"
+          : "bg-gradient-to-b from-slate-950 via-slate-900 to-slate-950 text-slate-100"
       }`}
     >
       {/* Full-Screen Live Camera Eye (when Camera ON) */}
@@ -404,24 +437,52 @@ export default function Home() {
         />
       )}
 
-      {/* Voice Agent View (when Camera OFF) */}
+      {/* Voice Agent View with Full-Screen Smart Robot Face (when Camera OFF) */}
       {!cameraEnabled && (
-        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center p-6 text-center gap-5 bg-white">
-          <div
-            className={`w-36 h-36 rounded-full border-[3.5px] border-blue-500 flex items-center justify-center transition-shadow duration-500 ${
-              isSpeakerActive
-                ? "shadow-[0_0_45px_rgba(59,130,246,0.22)] bg-blue-50/40"
-                : "bg-slate-50"
-            }`}
-          >
-            <Mic className={`w-14 h-14 text-blue-600 ${isSpeakerActive ? "animate-pulse" : "opacity-75"}`} />
-          </div>
-          <div className="space-y-1">
-            <h2 className="text-lg font-bold text-slate-900">Voice Agent Mode</h2>
-            <p className="text-xs text-slate-500">
+        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center p-6 text-center gap-5">
+          <AgentFace
+            expression={agentExpression}
+            isSpeaking={isSpeaking}
+            audioLevel={audioLevel}
+            size="lg"
+          />
+          <div className="space-y-1.5">
+            <div className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-slate-800/80 border border-slate-700 text-xs font-semibold text-slate-200">
+              <span>{expressionMeta.emoji}</span>
+              <span>{isSpeaking ? "Speaking" : expressionMeta.label}</span>
+            </div>
+            <p className="text-xs text-slate-400 pt-0.5">
               Camera is off. Turn Camera ON below to switch to Vision Agent.
             </p>
           </div>
+        </div>
+      )}
+
+      {/* Compact Floating Expression Avatar (when Camera ON) */}
+      {cameraEnabled && cameraActive && (
+        <div className="absolute bottom-24 left-4 sm:left-6 z-20 flex flex-col items-center gap-1 pointer-events-none">
+          {(recognizedFaces.length > 0 || unknownFaceCount > 0) && (
+            <span
+              className={`px-2.5 py-0.5 rounded-full backdrop-blur-md border text-[10px] font-semibold shadow-sm ${
+                recognizedFaces.length > 0
+                  ? "bg-emerald-950/85 border-emerald-500/60 text-emerald-200"
+                  : "bg-amber-950/85 border-amber-500/60 text-amber-200"
+              }`}
+            >
+              {recognizedFaces.length > 0
+                ? `👤 ${recognizedFaces.join(", ")}${unknownFaceCount > 0 ? ` (+${unknownFaceCount})` : ""}`
+                : "👤 Unknown person"}
+            </span>
+          )}
+          <AgentFace
+            expression={agentExpression}
+            isSpeaking={isSpeaking}
+            audioLevel={audioLevel}
+            size="sm"
+          />
+          <span className="px-2 py-0.5 rounded-full bg-slate-900/85 backdrop-blur-md border border-slate-700 text-[10px] font-semibold text-slate-200 shadow-sm">
+            {expressionMeta.emoji} {isSpeaking ? "Speaking" : expressionMeta.label}
+          </span>
         </div>
       )}
 
@@ -448,14 +509,14 @@ export default function Home() {
 
       {/* Floating Top Bar */}
       <header className="absolute top-0 left-0 right-0 z-20 p-4 sm:p-6 flex items-center justify-between pointer-events-none">
-        <div className="pointer-events-auto flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-white/90 backdrop-blur-sm border border-slate-200 shadow-sm text-xs font-medium text-slate-700">
+        <div className="pointer-events-auto flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-slate-900/85 backdrop-blur-md border border-slate-700/80 shadow-sm text-xs font-medium text-slate-200">
           <span
             className={`w-2.5 h-2.5 rounded-full ${
               isSpeakerActive
                 ? "bg-emerald-500 shadow-[0_0_8px_#10b981]"
                 : serverOnline
-                ? "bg-blue-500"
-                : "bg-slate-300"
+                ? "bg-sky-400"
+                : "bg-slate-500"
             }`}
           />
           <span>
@@ -467,8 +528,8 @@ export default function Home() {
           </span>
 
           <span
-            className={`pl-2 border-l border-slate-200 font-semibold text-[11px] ${
-              cameraEnabled ? "text-blue-600" : "text-indigo-600"
+            className={`pl-2 border-l border-slate-700 font-semibold text-[11px] ${
+              cameraEnabled ? "text-sky-400" : "text-indigo-400"
             }`}
           >
             {cameraEnabled
@@ -485,7 +546,7 @@ export default function Home() {
         <button
           type="button"
           onClick={() => setShowConfig(true)}
-          className="pointer-events-auto px-4 py-1.5 rounded-md bg-white/90 backdrop-blur-sm border-2 border-blue-500 text-blue-600 hover:bg-white font-mono text-sm font-semibold shadow-sm transition-colors flex items-center gap-2"
+          className="pointer-events-auto px-4 py-1.5 rounded-md bg-slate-900/85 backdrop-blur-md border border-sky-500/70 text-sky-400 hover:bg-slate-800 font-mono text-sm font-semibold shadow-sm transition-colors flex items-center gap-2"
         >
           <Sliders className="w-4 h-4" />
           backend config
@@ -497,14 +558,14 @@ export default function Home() {
         {/* Live Subtitle / Status Line */}
         <div className="pointer-events-auto max-w-md text-center px-4">
           {latestTranscript ? (
-            <p className="text-xs sm:text-sm text-slate-700 bg-white/90 backdrop-blur-sm border border-slate-200 rounded-full px-4 py-1.5 shadow-sm inline-block">
-              <span className="font-semibold text-blue-600 mr-1.5">
+            <p className="text-xs sm:text-sm text-slate-200 bg-slate-900/85 backdrop-blur-md border border-slate-700 rounded-full px-4 py-1.5 shadow-sm inline-block">
+              <span className="font-semibold text-sky-400 mr-1.5">
                 {latestTranscript.role === "user" ? "You:" : "Gemini:"}
               </span>
               {latestTranscript.text}
             </p>
           ) : (
-            <p className="text-xs text-slate-600 bg-white/85 backdrop-blur-sm border border-slate-200/80 rounded-full px-3.5 py-1 shadow-sm inline-block">
+            <p className="text-xs text-slate-300 bg-slate-900/80 backdrop-blur-md border border-slate-700/80 rounded-full px-3.5 py-1 shadow-sm inline-block">
               {cameraEnabled
                 ? cameraActive && wsConnected && isStreaming
                   ? `Vision Agent Active`
@@ -622,7 +683,7 @@ export default function Home() {
                   type="text"
                   value={backendUrl}
                   onChange={(e) => handleBackendUrlChange(e.target.value)}
-                  placeholder="https://control-hardwood-rage.ngrok-free.dev"
+                  placeholder="https://hardware.pravakta.ai"
                   className="w-full px-3 py-2 bg-slate-50 border border-slate-300 focus:border-blue-500 focus:bg-white rounded-xl text-sm outline-none font-mono"
                 />
                 <p className="text-[10px] text-slate-400">

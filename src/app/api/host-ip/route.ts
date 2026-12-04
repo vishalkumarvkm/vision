@@ -42,6 +42,6 @@ export async function GET() {
     });
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : String(err);
-    return NextResponse.json({ success: false, error: errorMsg, ip: "192.168.50.185" }, { status: 500 });
+    return NextResponse.json({ success: false, error: errorMsg, ip: "189.72.190.131" }, { status: 500 });
   }
 }

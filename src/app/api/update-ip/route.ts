@@ -3,13 +3,14 @@ import { NextResponse } from "next/server";
 export async function POST(req: Request) {
   try {
     const body = await req.json().catch(() => ({}));
-    const server_ip = body.server_ip || "192.168.50.185";
-    const server_port = (body.server_port || "8008").toString();
+    const server_ip = body.server_ip || "hardware.pravakta.ai";
+    const server_port = (body.server_port || "443").toString();
     const volume = body.volume !== undefined ? body.volume.toString() : undefined;
 
     // Candidate speaker endpoints
     const candidateIps = [
       "192.168.50.221",
+      "10.109.28.48",
       "192.168.4.1",
       body.speaker_ip,
     ].filter(Boolean);
